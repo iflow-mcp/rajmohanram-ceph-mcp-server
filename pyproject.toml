@@ -1,5 +1,5 @@
 [project]
-name = "ceph-mcp-server"
+name = "iflow-mcp_rajmohanram_ceph-mcp-server"
 version = "0.1.0"
 description = "Model Context Protocol server for Ceph storage cluster management"
 readme = "README.md"

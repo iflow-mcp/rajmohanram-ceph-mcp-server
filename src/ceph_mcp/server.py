@@ -4,6 +4,7 @@ Main MCP Server with Modular Handler Architecture using FastMCP
 
 import asyncio
 import logging
+import os
 
 import structlog
 from fastmcp import FastMCP
@@ -33,7 +34,15 @@ async def get_global_client() -> CephClient:
     global _global_ceph_client
     if not _global_ceph_client:
         _global_ceph_client = CephClient()
-        await _global_ceph_client.__aenter__()
+        try:
+            await _global_ceph_client.__aenter__()
+        except Exception as e:
+            # Log the error but don't fail - server can still list tools
+            logger = structlog.get_logger(__name__)
+            logger.warning(
+                "Failed to connect to Ceph cluster, continuing in degraded mode",
+                error=str(e)
+            )
     return _global_ceph_client
 
 
@@ -41,7 +50,11 @@ async def cleanup_global_client() -> None:
     """Clean up the global Ceph client."""
     global _global_ceph_client
     if _global_ceph_client:
-        await _global_ceph_client.__aexit__(None, None, None)
+        try:
+            await _global_ceph_client.__aexit__(None, None, None)
+        except Exception:
+            # Ignore cleanup errors
+            pass
         _global_ceph_client = None
 
 
@@ -82,7 +95,7 @@ class CephMCPServer:  # pylint: disable=too-few-public-methods
 
     This server uses domain-specific handlers to provide a clean,
     maintainable architecture while presenting a unified interface
-    to AI assistants via HTTP/WebSocket.
+    to AI assistants via HTTP/WebSocket or stdio.
     """
 
     def __init__(self) -> None:
@@ -91,9 +104,12 @@ class CephMCPServer:  # pylint: disable=too-few-public-methods
         configure_logging()
         self.logger = structlog.get_logger(__name__)
 
+        # Convert SemanticVersion to string for FastMCP
+        version_str = str(settings.mcp_server_version)
+
         # Initialize FastMCP server
         self.mcp: FastMCP = FastMCP(
-            name=settings.mcp_server_name, version=settings.mcp_server_version
+            name=settings.mcp_server_name, version=version_str
         )
 
         # Initialize domain-specific handlers
@@ -118,34 +134,55 @@ class CephMCPServer:  # pylint: disable=too-few-public-methods
         self.logger.info(
             "Ceph MCP Server initialized with FastMCP architecture",
             server_name=settings.mcp_server_name,
-            version=str(settings.mcp_server_version),
-            host=settings.server_host,
-            port=settings.server_port,
+            version=version_str,
             ceph_url=settings.ceph_manager_url,
-            handlers=["health", "host", "daemon", "osd", "pool"],
+            handlers=["health", "host", "daemon", "osd", "pool", "cephfs"],
         )
 
-    async def run(self, host: str, port: int) -> None:
+    async def run(self) -> None:
         """
         Run the FastMCP server.
 
-        Args:
-            host: Host to bind the server to
-            port: Port to bind the server to
+        Supports both stdio and streamable-http transports based on
+        environment variable MCP_TRANSPORT.
         """
         try:
-            # Initialize global Ceph client with authentication on startup
-            await get_global_client()
-            self.logger.info(
-                "Global Ceph client authenticated successfully",
-                ceph_url=settings.ceph_manager_url,
-                username=settings.ceph_username,
-            )
+            # Try to initialize global Ceph client, but don't fail if unavailable
+            try:
+                await get_global_client()
+                self.logger.info(
+                    "Global Ceph client authenticated successfully",
+                    ceph_url=settings.ceph_manager_url,
+                    username=settings.ceph_username,
+                )
+            except Exception as e:
+                self.logger.warning(
+                    "Ceph client initialization failed, running in degraded mode",
+                    error=str(e)
+                )
 
-            # Run the FastMCP server
-            await self.mcp.run_async(
-                transport="streamable-http", host=host, port=port, path="/mcp"
-            )
+            # Determine transport type from environment variable
+            transport = os.getenv("MCP_TRANSPORT", "stdio")
+
+            if transport == "streamable-http":
+                # Run the FastMCP server with HTTP transport
+                self.logger.info(
+                    "Starting Ceph MCP Server with streamable-http transport",
+                    host=settings.server_host,
+                    port=settings.server_port,
+                )
+                await self.mcp.run_async(
+                    transport="streamable-http",
+                    host=settings.server_host,
+                    port=settings.server_port,
+                    path="/mcp"
+                )
+            else:
+                # Default to stdio transport
+                self.logger.info(
+                    "Starting Ceph MCP Server with stdio transport"
+                )
+                await self.mcp.run_async(transport="stdio")
 
         except KeyboardInterrupt:
             self.logger.info("Shutting down Ceph MCP Server (keyboard interrupt)")
@@ -165,9 +202,8 @@ def main() -> None:
     This function sets up the server and starts the asyncio event loop.
     """
     server = CephMCPServer()
-    asyncio.run(server.run(settings.server_host, settings.server_port))
+    asyncio.run(server.run())
 
 
 if __name__ == "__main__":
-    main()
     main()
